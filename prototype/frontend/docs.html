@@ -96,7 +96,7 @@
       <p><a id="schemaLink" href="/openapi.json">Open the machine-readable API schema</a></p>
     </section>
 
-    <div class="note"><strong>Local setup:</strong> start FastAPI from <code>prototype/backend</code> with <code>python -m uvicorn main:app --reload</code>. Neo4j features need <code>NEO4J_URI</code>, <code>NEO4J_USERNAME</code>, and <code>NEO4J_PASSWORD</code> in <code>prototype/backend/.env</code>. For public GitHub imports, <code>GITHUB_TOKEN</code> is optional; add a fine-grained, read-only token there if you hit GitHub's unauthenticated rate limit. Keep <code>.env</code> private and out of Git.</div>
+    <div class="note"><strong>Local setup:</strong> start FastAPI from <code>prototype/backend</code> with <code>python -m uvicorn main:app --reload</code>. No external database is required locally (SQLite is used automatically). For persistent cloud storage, set <code>DATABASE_URL</code> to a PostgreSQL instance in <code>prototype/backend/.env</code>. For public GitHub imports, <code>GITHUB_TOKEN</code> is optional; add a fine-grained, read-only token there if you hit GitHub's unauthenticated rate limit. Keep <code>.env</code> private and out of Git.</div>
 
     <section class="card">
       <div class="endpoint"><span class="method">GET</span><span class="path">/</span></div>
@@ -111,14 +111,14 @@
 
     <section class="card">
       <div class="endpoint"><span class="method">GET</span><span class="path">/health</span></div>
-      <p>Checks that the FastAPI process is responding. Opens the endpoint directly in a new tab. This check does not verify the Neo4j connection.</p>
+      <p>Checks that the FastAPI process and graph database (PostgreSQL or local SQLite) are responding, and returns node/edge counts. Opens the endpoint directly in a new tab.</p>
       <pre>{ "status": "healthy" }</pre>
       <button type="button" onclick="openHealthEndpoint()">Check API health</button>
     </section>
 
     <section class="card">
       <div class="endpoint"><span class="method post">POST</span><span class="path">/api/repositories</span></div>
-      <p>Fetches a bounded sample of recent history from a public GitHub repository and imports it into Neo4j. Enter the repository URL or its <code>owner/repo</code> name. Public imports need no token, though GitHub may rate-limit repeated unauthenticated requests.</p>
+      <p>Concurrently fetches a bounded sample of recent history from a public GitHub repository and imports it into the graph database. Enter the repository URL or its <code>owner/repo</code> name. Public imports need no token, though GitHub may rate-limit repeated unauthenticated requests.</p>
       <p><strong>Example request</strong> (replace <code>owner/repo</code> with the public repository you want to import)</p>
       <pre>{ "repository": "owner/repo" }</pre>
       <p><strong>Example successful response</strong> (record counts vary)</p>
@@ -126,7 +126,7 @@
   "status": "imported",
   "repository": "owner/repo",
   "counts": { "commits": 20, "pull_requests": 10, "issues": 15 },
-  "message": "Imported recent public history for owner/repo into Neo4j."
+  "message": "Imported recent public history for owner/repo in 2.4s."
 }</pre>
       <p class="muted">Each import requests up to 20 commits, 10 merged pull requests, and 15 issues; GitHub may return fewer. This API reference shows examples, not live import status. Check the success message on the Evidence Engine; after a successful import, Graph Explorer focuses on that repository. An unsuccessful import does not change the selected graph.</p>
     </section>
@@ -138,7 +138,7 @@
       <pre>{ "question": "What changed to support chardet 6.0?", "repository": "encode/httpx" }</pre>
       <p><strong>Response shape</strong></p>
       <pre>{
-  "answer": "I found 1 direct text match(es) and 1 linked context record(s) in the Neo4j graph. Review the sources for supporting evidence.",
+  "answer": "I found 1 direct text match(es) and 1 linked context record(s) in the graph database. Review the sources for supporting evidence.",
   "sources": [
     { "type": "Issue", "identifier": "encode/httpx#123", "title": "Example issue", "match_reason": "Direct keyword match", "url": "https://github.com/..." },
     { "type": "PullRequest", "identifier": "encode/httpx#124", "title": "Example linked PR", "match_reason": "Linked to matching issue encode/httpx#123", "url": "https://github.com/..." }
@@ -152,7 +152,7 @@
 
     <section class="card">
       <div class="endpoint"><span class="method">GET</span><span class="path">/api/graph?q={owner/repo}&amp;focus={record IDs}</span></div>
-      <p>Returns up to 150 Neo4j relationships as nodes and edges. The optional <code>q</code> parameter scopes records to a repository, for example <code>?q=encode%2Fhttpx</code>. The optional comma-separated <code>focus</code> parameter prioritizes edges touching evidence IDs, for example <code>&amp;focus=encode%2Fhttpx%23123</code>. Graph Explorer then displays the latest query matches and their direct connections. Open it in the same browser tab after running a question so it can read the saved results.</p>
+      <p>Returns up to 150 graph relationships as nodes and edges. The optional <code>q</code> parameter scopes records to a repository, for example <code>?q=encode%2Fhttpx</code>. The optional comma-separated <code>focus</code> parameter prioritizes edges touching evidence IDs, for example <code>&amp;focus=encode%2Fhttpx%23123</code>. Graph Explorer then displays the latest query matches and their direct connections. Open it in the same browser tab after running a question so it can read the saved results.</p>
       <pre>{
   "status": "connected",
   "nodes": [
@@ -167,7 +167,7 @@
       <pre id="graphOutput" class="try-output" hidden></pre>
     </section>
 
-      <p class="muted">Common errors: <code>422</code> means the request is invalid; <code>502</code> means GitHub rejected the fetch (including rate limits); <code>503</code> means Neo4j could not be reached; <code>504</code> means GitHub took too long. If GitHub rate-limits a public import, wait for its limit to reset or configure optional <code>GITHUB_TOKEN</code> in the ignored backend <code>.env</code> file, then restart FastAPI. A healthy <code>/health</code> response confirms the API process is running; it does not confirm that Neo4j is reachable.</p>
+      <p class="muted">Common errors: <code>422</code> means the request is invalid; <code>502</code> means GitHub rejected the fetch (including rate limits); <code>503</code> means the database could not be reached; <code>504</code> means GitHub took too long. If GitHub rate-limits a public import, wait for its limit to reset or configure optional <code>GITHUB_TOKEN</code> in the ignored backend <code>.env</code> file, then restart FastAPI.</p>
   </main>
   </div>
   <script>

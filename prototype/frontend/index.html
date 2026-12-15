@@ -78,12 +78,12 @@
         <div class="input-wrapper">
           <textarea 
             id="question-input" 
-            placeholder="Why was Neo4j chosen over PostgreSQL for indexing repository entities?"
+            placeholder="Why does Click handle empty strings or shell completion?"
             rows="3"
           ></textarea>
         </div>
         <div class="input-footer">
-          <span class="hint-text">Powered by Neo4j graph evidence</span>
+          <span class="hint-text">Powered by PostgreSQL graph evidence</span>
           <button id="submit-btn" class="glow-button" onclick="submitQuestion()">
             <span>Query System</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
@@ -93,7 +93,7 @@
 
       <div id="loading-spinner" class="loading-container hidden">
         <div class="pulse-ring"></div>
-        <p>Traversing Neo4j knowledge graph & synthesizing evidence...</p>
+        <p>Searching repository knowledge graph &amp; gathering evidence...</p>
       </div>
 
       <div id="results-section" class="results-container hidden">

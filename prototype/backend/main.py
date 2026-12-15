@@ -26,7 +26,7 @@ class HealthResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    question: str = Field(..., example="Why was Neo4j chosen over PostgreSQL for indexing repository entities?")
+    question: str = Field(..., example="Why does Click handle empty strings or shell completion?")
     repository: str | None = Field(
         default=None,
         max_length=200,
@@ -65,6 +65,7 @@ app.add_middleware(
         "http://localhost:5500",
         "http://127.0.0.1:5500",
     ],
+    allow_origin_regex=r"https://.*\.onrender\.com|http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
