@@ -1,19 +1,31 @@
-"""Embedded, always-on SQLite-backed graph store for repository evidence.
+"""Persistent graph store backed by PostgreSQL (when DATABASE_URL is set)
+with an automatic local SQLite fallback for zero-config development.
 
-This store persists nodes (Repository, Commit, PullRequest, Issue, Developer,
-File) and directed relationships locally using SQLite in WAL mode so the
-database never pauses, sleeps, or requires an external cloud instance.
+Using PostgreSQL with a connection pool keeps data persistent across server
+restarts/redeploys (no ephemeral disk resets) while keeping queries fast.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
+from dotenv import load_dotenv
+
+try:
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover - optional if psycopg is not installed
+    dict_row = None
+    ConnectionPool = None
+
+
+load_dotenv(Path(__file__).with_name(".env"))
 
 DEFAULT_DB_PATH = Path(__file__).parent / "data" / "codeinsight_graph.db"
 DEFAULT_SEED_PATH = Path(__file__).parent / "data" / "pallets_click_final.json"
@@ -29,18 +41,69 @@ RELATION_PRIORITY = {
 }
 
 
-class GraphStore:
-    """Thread-safe embedded graph database backed by SQLite."""
+def _normalize_postgres_url(url: str) -> str:
+    url = url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
-        configured = db_path or os.getenv("GRAPH_DB_PATH") or DEFAULT_DB_PATH
-        self.db_path = Path(configured)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+class GraphStore:
+    """Thread-safe graph database using pooled PostgreSQL or local SQLite."""
+
+    def __init__(
+        self,
+        database_url: str | None = None,
+        db_path: str | Path | None = None,
+    ) -> None:
+        raw_pg_url = database_url if database_url is not None else (
+            os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
+        )
+        self.postgres_url = _normalize_postgres_url(raw_pg_url) if raw_pg_url.strip() else ""
+        self.use_postgres = bool(self.postgres_url)
+        self.backend_name = "postgresql (persistent)" if self.use_postgres else "sqlite-graph (local)"
+
         self._lock = threading.Lock()
+        self._pool: Optional[Any] = None
+
+        if self.use_postgres:
+            if ConnectionPool is None or dict_row is None:
+                raise RuntimeError(
+                    "DATABASE_URL is set, but psycopg/psycopg_pool is not installed. "
+                    "Install psycopg[binary] and psycopg_pool."
+                )
+            self._pool = ConnectionPool(
+                conninfo=self.postgres_url,
+                min_size=1,
+                max_size=10,
+                kwargs={"row_factory": dict_row, "connect_timeout": 10},
+                open=True,
+            )
+            self.db_path = None
+        else:
+            configured = db_path or os.getenv("GRAPH_DB_PATH") or DEFAULT_DB_PATH
+            self.db_path = Path(configured)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
         self._init_schema()
         self._seed_if_empty()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.use_postgres else query
+
+    @contextmanager
+    def _connect(self) -> Iterator[Any]:
+        if self.use_postgres:
+            assert self._pool is not None
+            with self._pool.connection() as conn:
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            return
+
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=10.0,
@@ -50,48 +113,57 @@ class GraphStore:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS nodes (
-                    id TEXT PRIMARY KEY,
-                    type TEXT NOT NULL,
-                    label TEXT DEFAULT '',
-                    title TEXT DEFAULT '',
-                    message TEXT DEFAULT '',
-                    body TEXT DEFAULT '',
-                    author TEXT DEFAULT 'Unknown',
-                    date TEXT DEFAULT '',
-                    url TEXT DEFAULT '',
-                    path TEXT DEFAULT '',
-                    repository TEXT DEFAULT ''
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type);
-                CREATE INDEX IF NOT EXISTS idx_nodes_repo ON nodes(repository);
-
-                CREATE TABLE IF NOT EXISTS edges (
-                    source TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    relation TEXT NOT NULL,
-                    PRIMARY KEY (source, relation, target)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source);
-                CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target);
-                CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(relation);
-                """
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS nodes (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                label TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                message TEXT DEFAULT '',
+                body TEXT DEFAULT '',
+                author TEXT DEFAULT 'Unknown',
+                date TEXT DEFAULT '',
+                url TEXT DEFAULT '',
+                path TEXT DEFAULT '',
+                repository TEXT DEFAULT ''
             )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type)",
+            "CREATE INDEX IF NOT EXISTS idx_nodes_repo ON nodes(repository)",
+            """
+            CREATE TABLE IF NOT EXISTS edges (
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                PRIMARY KEY (source, relation, target)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source)",
+            "CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target)",
+            "CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(relation)",
+        ]
+        with self._lock, self._connect() as conn:
+            for stmt in statements:
+                conn.execute(stmt)
 
     def _seed_if_empty(self) -> None:
-        """Auto-seed with bundled sample dataset if the graph is empty."""
+        """Auto-seed with bundled sample dataset only when the database is empty."""
         if not DEFAULT_SEED_PATH.exists():
             return
         with self._lock, self._connect() as conn:
-            count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM nodes").fetchone()
+            count = row["cnt"] if isinstance(row, dict) else row[0]
             if count > 0:
                 return
         try:
@@ -111,15 +183,15 @@ class GraphStore:
 
     def stats(self) -> Dict[str, int]:
         with self._connect() as conn:
-            node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-            edge_count = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
-            repo_count = conn.execute(
-                "SELECT COUNT(*) FROM nodes WHERE type = 'Repository'"
-            ).fetchone()[0]
+            n_row = conn.execute("SELECT COUNT(*) AS cnt FROM nodes").fetchone()
+            e_row = conn.execute("SELECT COUNT(*) AS cnt FROM edges").fetchone()
+            r_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM nodes WHERE type = 'Repository'"
+            ).fetchone()
         return {
-            "repositories": repo_count,
-            "nodes": node_count,
-            "edges": edge_count,
+            "repositories": r_row["cnt"] if isinstance(r_row, dict) else r_row[0],
+            "nodes": n_row["cnt"] if isinstance(n_row, dict) else n_row[0],
+            "edges": e_row["cnt"] if isinstance(e_row, dict) else e_row[0],
         }
 
     def import_repository_data(self, data: Dict[str, Any]) -> None:
@@ -264,35 +336,42 @@ class GraphStore:
             for issue_id in pr.get("issue_ids", []):
                 edges_to_upsert.append((pr_id, issue_id, "REFERENCES_ISSUE"))
 
+        node_sql = self._sql(
+            """
+            INSERT INTO nodes (
+                id, type, label, title, message, body,
+                author, date, url, path, repository
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                type = excluded.type,
+                label = excluded.label,
+                title = excluded.title,
+                message = excluded.message,
+                body = excluded.body,
+                author = excluded.author,
+                date = excluded.date,
+                url = excluded.url,
+                path = excluded.path,
+                repository = excluded.repository
+            """
+        )
+        edge_sql = self._sql(
+            """
+            INSERT INTO edges (source, target, relation)
+            VALUES (?, ?, ?)
+            ON CONFLICT (source, relation, target) DO NOTHING
+            """
+        )
+
         with self._lock, self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO nodes (
-                    id, type, label, title, message, body,
-                    author, date, url, path, repository
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    type = excluded.type,
-                    label = excluded.label,
-                    title = excluded.title,
-                    message = excluded.message,
-                    body = excluded.body,
-                    author = excluded.author,
-                    date = excluded.date,
-                    url = excluded.url,
-                    path = excluded.path,
-                    repository = excluded.repository
-                """,
-                nodes_to_upsert,
-            )
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO edges (source, target, relation)
-                VALUES (?, ?, ?)
-                """,
-                edges_to_upsert,
-            )
+            if self.use_postgres:
+                with conn.cursor() as cur:
+                    cur.executemany(node_sql, nodes_to_upsert)
+                    cur.executemany(edge_sql, edges_to_upsert)
+            else:
+                conn.executemany(node_sql, nodes_to_upsert)
+                conn.executemany(edge_sql, edges_to_upsert)
 
     @staticmethod
     def _repo_from_id(node_id: str, fallback: str = "") -> str:
@@ -313,6 +392,9 @@ class GraphStore:
             return []
 
         repo_filter = repository.strip().lower() if repository and repository.strip() else None
+        lower_keywords = [kw.lower() for kw in keywords if kw]
+        if not lower_keywords:
+            return []
 
         sql = """
             SELECT id, type, title, message, body, author, date, url, repository
@@ -324,12 +406,20 @@ class GraphStore:
             sql += " AND (repository = ? OR lower(id) LIKE ? OR lower(id) LIKE ?)"
             params.extend([repo_filter, f"{repo_filter}@%", f"{repo_filter}#%"])
 
+        # Push keyword pre-filtering into SQL so PostgreSQL returns only matching rows.
+        kw_clauses = []
+        for kw in lower_keywords:
+            like = f"%{kw}%"
+            kw_clauses.append(
+                "(lower(message) LIKE ? OR lower(title) LIKE ? OR lower(body) LIKE ?)"
+            )
+            params.extend([like, like, like])
+        sql += " AND (" + " OR ".join(kw_clauses) + ")"
+
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(self._sql(sql), params).fetchall()
 
         direct_records: List[Dict[str, Any]] = []
-        lower_keywords = [kw.lower() for kw in keywords if kw]
-
         for row in rows:
             title_text = f"{row['message'] or ''} {row['title'] or ''}".lower()
             body_text = (row["body"] or "").lower()
@@ -374,32 +464,36 @@ class GraphStore:
             placeholders = ",".join("?" for _ in matched_issue_ids)
             with self._connect() as conn:
                 linked_prs = conn.execute(
-                    f"""
-                    SELECT
-                        e.target AS issue_id,
-                        p.id, p.title, p.body, p.author, p.date, p.url, p.repository
-                    FROM edges e
-                    JOIN nodes p ON p.id = e.source
-                    WHERE e.relation = 'REFERENCES_ISSUE'
-                      AND e.target IN ({placeholders})
-                    LIMIT 10
-                    """,
+                    self._sql(
+                        f"""
+                        SELECT
+                            e.target AS issue_id,
+                            p.id, p.title, p.body, p.author, p.date, p.url, p.repository
+                        FROM edges e
+                        JOIN nodes p ON p.id = e.source
+                        WHERE e.relation = 'REFERENCES_ISSUE'
+                          AND e.target IN ({placeholders})
+                        LIMIT 10
+                        """
+                    ),
                     matched_issue_ids,
                 ).fetchall()
 
                 linked_commits = conn.execute(
-                    f"""
-                    SELECT
-                        e1.target AS issue_id,
-                        e1.source AS pr_id,
-                        c.id, c.message, c.author, c.date, c.url, c.repository
-                    FROM edges e1
-                    JOIN edges e2 ON e2.source = e1.source AND e2.relation = 'INCLUDES_COMMIT'
-                    JOIN nodes c ON c.id = e2.target
-                    WHERE e1.relation = 'REFERENCES_ISSUE'
-                      AND e1.target IN ({placeholders})
-                    LIMIT 10
-                    """,
+                    self._sql(
+                        f"""
+                        SELECT
+                            e1.target AS issue_id,
+                            e1.source AS pr_id,
+                            c.id, c.message, c.author, c.date, c.url, c.repository
+                        FROM edges e1
+                        JOIN edges e2 ON e2.source = e1.source AND e2.relation = 'INCLUDES_COMMIT'
+                        JOIN nodes c ON c.id = e2.target
+                        WHERE e1.relation = 'REFERENCES_ISSUE'
+                          AND e1.target IN ({placeholders})
+                        LIMIT 10
+                        """
+                    ),
                     matched_issue_ids,
                 ).fetchall()
 
@@ -515,7 +609,7 @@ class GraphStore:
             )
 
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(self._sql(sql), params).fetchall()
 
         sorted_rows = sorted(
             rows,
@@ -601,6 +695,11 @@ class GraphStore:
             )
 
         return {"status": "connected", "nodes": nodes, "edges": edges}
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
+            self._pool = None
 
 
 graph_store = GraphStore()

@@ -21,7 +21,7 @@ class MessageResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = Field(..., example="healthy")
-    database: str = Field(default="sqlite-graph (always-on)", example="sqlite-graph (always-on)")
+    database: str = Field(default="postgresql (persistent)", example="postgresql (persistent)")
     stats: dict = Field(default_factory=dict)
 
 
@@ -87,14 +87,14 @@ async def read_root():
     "/health",
     tags=["System"],
     summary="System Health Check",
-    description="Performs a lightweight health check on the FastAPI application server and embedded graph database.",
+    description="Performs a lightweight health check on the FastAPI application server and graph database.",
     response_model=HealthResponse,
 )
 async def health_check():
     healthy = graph_store.is_healthy()
     return {
         "status": "healthy" if healthy else "degraded",
-        "database": "sqlite-graph (always-on)",
+        "database": graph_store.backend_name,
         "stats": graph_store.stats() if healthy else {},
     }
 
