@@ -1,19 +1,28 @@
-"""Fetch a bounded, useful GitHub history dataset for the Neo4j MVP.
+"""Fetch a bounded, useful GitHub history dataset concurrently.
 
-The defaults collect recent commits, merged pull requests, and issues. The
-script also includes commits belonging to the selected pull requests so the
-Neo4j importer can build PR-to-commit relationships. It does not clone the
-entire repository or attempt an unbounded history download.
+The defaults collect recent commits, merged pull requests, and issues using
+concurrent HTTP requests with connection pooling so ingestion completes in a
+few seconds instead of tens of seconds sequentially.
 """
 
+from __future__ import annotations
+
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import threading
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - fallback if httpx is not installed
+    httpx = None
 
 
 API_ROOT = "https://api.github.com"
@@ -22,6 +31,7 @@ DEFAULT_OWNER = "pallets"
 DEFAULT_REPO = "click"
 BODY_LIMIT = 5000
 MAX_PAGE_SIZE = 100
+MAX_WORKERS = 10
 
 
 def parse_args():
@@ -63,17 +73,15 @@ def parse_args():
 
 
 class GitHubClient:
-    def __init__(self, owner, repo):
+    """Thread-safe GitHub REST API client with connection pooling."""
+
+    def __init__(self, owner: str, repo: str) -> None:
         self.owner = owner
         self.repo = repo
         self.base_url = f"{API_ROOT}/repos/{owner}/{repo}"
         self.request_count = 0
+        self._lock = threading.Lock()
         self.token = os.getenv("GITHUB_TOKEN")
-
-    def get_json(self, path, params=None):
-        url = f"{self.base_url}{path}"
-        if params:
-            url = f"{url}?{urlencode(params)}"
 
         headers = {
             "Accept": "application/vnd.github+json",
@@ -82,18 +90,64 @@ class GitHubClient:
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        self._headers = headers
+        self._client = (
+            httpx.Client(
+                headers=headers,
+                timeout=20.0,
+                limits=httpx.Limits(max_connections=MAX_WORKERS + 4, max_keepalive_connections=MAX_WORKERS),
+            )
+            if httpx is not None
+            else None
+        )
 
-        request = Request(url, headers=headers)
-        self.request_count += 1
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+
+    def __enter__(self) -> "GitHubClient":
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+    def get_json(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        url = f"{self.base_url}{path}"
+        with self._lock:
+            self.request_count += 1
+
+        if self._client is not None:
+            try:
+                response = self._client.get(url, params=params)
+                if response.status_code in (403, 429):
+                    raise RuntimeError(
+                        "GitHub API rate limit reached. Wait and try again, or set "
+                        "GITHUB_TOKEN to raise the API limit."
+                    )
+                if response.status_code == 404:
+                    raise RuntimeError(
+                        f"GitHub could not find {self.owner}/{self.repo}{path}. "
+                        "Check the owner and repository spelling."
+                    )
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"GitHub API returned HTTP {response.status_code} for {path}."
+                    )
+                return response.json()
+            except httpx.HTTPError as error:
+                raise RuntimeError(f"Could not connect to GitHub: {error}") from error
+
+        if params:
+            url = f"{url}?{urlencode(params)}"
+        request = Request(url, headers=self._headers)
         try:
-            with urlopen(request, timeout=30) as response:
+            with urlopen(request, timeout=20) as response:
                 return json.load(response)
         except HTTPError as error:
             if error.code in (403, 429):
                 raise RuntimeError(
-                    "GitHub API rate limit reached. Wait and run the command again. "
-                    "For a public repository, no token is required; an optional "
-                    "GITHUB_TOKEN environment variable raises the API limit."
+                    "GitHub API rate limit reached. Wait and try again, or set "
+                    "GITHUB_TOKEN to raise the API limit."
                 ) from error
             if error.code == 404:
                 raise RuntimeError(
@@ -105,12 +159,12 @@ class GitHubClient:
             raise RuntimeError(f"Could not connect to GitHub: {error.reason}") from error
 
 
-def author_login(record):
+def author_login(record: Dict[str, Any]) -> Optional[str]:
     user = record.get("user") or record.get("author") or {}
     return user.get("login")
 
 
-def make_issue(issue, repository_id):
+def make_issue(issue: Dict[str, Any], repository_id: str) -> Dict[str, Any]:
     return {
         "id": f"{repository_id}#{issue['number']}",
         "number": issue["number"],
@@ -124,7 +178,7 @@ def make_issue(issue, repository_id):
     }
 
 
-def commit_record(item, repository_id):
+def commit_record(item: Dict[str, Any], repository_id: str) -> Dict[str, Any]:
     commit_details = item.get("commit") or {}
     author_details = commit_details.get("author") or {}
     return {
@@ -140,7 +194,12 @@ def commit_record(item, repository_id):
     }
 
 
-def add_commit(item, repository_id, commits_by_sha, pull_request_id=None):
+def add_commit(
+    item: Dict[str, Any],
+    repository_id: str,
+    commits_by_sha: Dict[str, Dict[str, Any]],
+    pull_request_id: Optional[str] = None,
+) -> Dict[str, Any]:
     sha = item["sha"]
     if sha not in commits_by_sha:
         commits_by_sha[sha] = commit_record(item, repository_id)
@@ -151,9 +210,18 @@ def add_commit(item, repository_id, commits_by_sha, pull_request_id=None):
     return commit
 
 
-def fetch_matching(client, path, params, desired_count, predicate):
+def fetch_matching(
+    client: GitHubClient,
+    path: str,
+    params: Dict[str, Any],
+    desired_count: int,
+    predicate: Callable[[Dict[str, Any]], bool],
+) -> List[Dict[str, Any]]:
     """Read pages until enough matching records are collected or results end."""
-    matches = []
+    if desired_count <= 0:
+        return []
+
+    matches: List[Dict[str, Any]] = []
     page = 1
     per_page = MAX_PAGE_SIZE
 
@@ -171,139 +239,198 @@ def fetch_matching(client, path, params, desired_count, predicate):
     return matches[:desired_count]
 
 
-def main():
-    args = parse_args()
-    repository_id = f"{args.owner}/{args.repo}"
-    client = GitHubClient(args.owner, args.repo)
+def fetch_repository_dataset(
+    owner: str,
+    repo: str,
+    *,
+    commits: int = 20,
+    pull_requests: int = 10,
+    issues: int = 15,
+    commit_details: int = 8,
+    linked_issue_details: int = 5,
+) -> tuple[Dict[str, Any], int]:
+    """Fetch normalized repository history concurrently and return (data, request_count)."""
+    repository_id = f"{owner}/{repo}"
 
-    repository_info = client.get_json("")
-    data = {
-        "repository": {
-            "id": repository_id,
-            "name": repository_info.get("name") or args.repo,
-            "url": repository_info.get("html_url"),
-            "source_url": repository_info.get("html_url"),
-        },
-        "commits": [],
-        "pull_requests": [],
-        "issues": [],
-    }
-
-    commits_by_sha = {}
-    issues_by_id = {}
-
-    print(f"Fetching public GitHub history for {repository_id}...")
-
-    # Fetch a useful recent commit window. The list endpoint supplies commit
-    # metadata; details are requested only for the configured number of commits
-    # so the script stays within the unauthenticated API budget.
-    commit_summaries = client.get_json(
-        "/commits",
-        {"per_page": max(args.commits, 1), "page": 1},
-    ) if args.commits else []
-
-    for item in commit_summaries[:args.commits]:
-        add_commit(item, repository_id, commits_by_sha)
-
-    detail_count = min(args.commit_details, len(commit_summaries))
-    for item in commit_summaries[:detail_count]:
-        detailed = client.get_json(f"/commits/{item['sha']}")
-        record = add_commit(detailed, repository_id, commits_by_sha)
-        record["files"] = [
-            changed_file["filename"]
-            for changed_file in detailed.get("files", [])
-            if changed_file.get("filename")
-        ]
-
-    # Only merged PRs are useful evidence of changes that entered the repo.
-    pull_requests = fetch_matching(
-        client,
-        "/pulls",
-        {"state": "closed", "sort": "updated", "direction": "desc"},
-        args.pull_requests,
-        lambda pull_request: bool(pull_request.get("merged_at")),
-    )
-
-    closing_issue_pattern = re.compile(
-        r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+#(\d+)\b"
-    )
-    linked_issue_numbers = []
-
-    for pull_request in pull_requests:
-        pull_request_id = f"{repository_id}#{pull_request['number']}"
-        commit_summaries = client.get_json(
-            f"/pulls/{pull_request['number']}/commits",
-            {"per_page": MAX_PAGE_SIZE, "page": 1},
-        )
-        commit_ids = []
-
-        for item in commit_summaries:
-            commit = add_commit(
-                item,
-                repository_id,
-                commits_by_sha,
-                pull_request_id=pull_request_id,
+    with GitHubClient(owner, repo) as client:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            repo_future = pool.submit(client.get_json, "")
+            commits_future = (
+                pool.submit(
+                    client.get_json,
+                    "/commits",
+                    {"per_page": max(commits, 1), "page": 1},
+                )
+                if commits > 0
+                else None
             )
-            if commit["id"] not in commit_ids:
-                commit_ids.append(commit["id"])
+            prs_future = pool.submit(
+                fetch_matching,
+                client,
+                "/pulls",
+                {"state": "closed", "sort": "updated", "direction": "desc"},
+                pull_requests,
+                lambda pr: bool(pr.get("merged_at")),
+            )
+            issues_future = pool.submit(
+                fetch_matching,
+                client,
+                "/issues",
+                {"state": "all", "sort": "updated", "direction": "desc"},
+                issues,
+                lambda item: not item.get("pull_request"),
+            )
 
-        body = pull_request.get("body") or ""
-        issue_numbers = list(dict.fromkeys(
-            int(number) for number in closing_issue_pattern.findall(body)
-        ))
-        linked_issue_numbers.extend(issue_numbers)
+            repository_info = repo_future.result()
+            commit_summaries = commits_future.result() if commits_future else []
+            merged_prs = prs_future.result()
+            issue_summaries = issues_future.result()
 
-        data["pull_requests"].append({
-            "id": pull_request_id,
-            "number": pull_request["number"],
-            "title": pull_request.get("title") or "",
-            "body": body[:BODY_LIMIT],
-            "author_login": author_login(pull_request),
-            "created_at": pull_request.get("created_at"),
-            "merged_at": pull_request.get("merged_at"),
-            "url": pull_request.get("html_url"),
-            "source_url": pull_request.get("html_url"),
-            "commit_ids": commit_ids,
-            "issue_ids": [],
-            "closing_issue_numbers": issue_numbers,
-        })
+        data: Dict[str, Any] = {
+            "repository": {
+                "id": repository_id,
+                "name": repository_info.get("name") or repo,
+                "url": repository_info.get("html_url"),
+                "source_url": repository_info.get("html_url"),
+            },
+            "commits": [],
+            "pull_requests": [],
+            "issues": [],
+        }
 
-    # Issues endpoint also returns PRs, so exclude records carrying pull_request.
-    issue_summaries = fetch_matching(
-        client,
-        "/issues",
-        {"state": "all", "sort": "updated", "direction": "desc"},
-        args.issues,
-        lambda issue: not issue.get("pull_request"),
-    )
-    for issue in issue_summaries:
-        record = make_issue(issue, repository_id)
-        issues_by_id[record["id"]] = record
+        commits_by_sha: Dict[str, Dict[str, Any]] = {}
+        issues_by_id: Dict[str, Dict[str, Any]] = {}
 
-    # Fetch only a bounded number of linked issues missing from the recent issue
-    # window. These are the explicit GitHub closing references in PR bodies.
-    remaining_link_fetches = args.linked_issue_details
-    for number in dict.fromkeys(linked_issue_numbers):
-        issue_id = f"{repository_id}#{number}"
-        if issue_id in issues_by_id:
-            continue
-        if remaining_link_fetches <= 0:
-            break
+        for item in commit_summaries[:commits]:
+            add_commit(item, repository_id, commits_by_sha)
 
-        issue = client.get_json(f"/issues/{number}")
-        remaining_link_fetches -= 1
-        if not issue.get("pull_request"):
+        for issue in issue_summaries:
             record = make_issue(issue, repository_id)
             issues_by_id[record["id"]] = record
 
-    for pull_request in data["pull_requests"]:
-        for number in pull_request.pop("closing_issue_numbers"):
-            issue_id = f"{repository_id}#{number}"
-            if issue_id in issues_by_id and issue_id not in pull_request["issue_ids"]:
-                pull_request["issue_ids"].append(issue_id)
+        closing_issue_pattern = re.compile(
+            r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+#(\d+)\b"
+        )
 
-    data["commits"] = list(commits_by_sha.values())
-    data["issues"] = list(issues_by_id.values())
+        detail_targets = commit_summaries[: min(commit_details, len(commit_summaries))]
+        pr_commit_results: Dict[int, List[Dict[str, Any]]] = {}
+        commit_detail_results: Dict[str, Dict[str, Any]] = {}
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            detail_futures = {
+                pool.submit(client.get_json, f"/commits/{item['sha']}"): item["sha"]
+                for item in detail_targets
+            }
+            pr_futures = {
+                pool.submit(
+                    client.get_json,
+                    f"/pulls/{pr['number']}/commits",
+                    {"per_page": MAX_PAGE_SIZE, "page": 1},
+                ): pr["number"]
+                for pr in merged_prs
+            }
+
+            for future in as_completed(detail_futures):
+                sha = detail_futures[future]
+                commit_detail_results[sha] = future.result()
+
+            for future in as_completed(pr_futures):
+                pr_number = pr_futures[future]
+                pr_commit_results[pr_number] = future.result()
+
+        for sha, detailed in commit_detail_results.items():
+            record = add_commit(detailed, repository_id, commits_by_sha)
+            record["files"] = [
+                changed_file["filename"]
+                for changed_file in detailed.get("files", [])
+                if changed_file.get("filename")
+            ]
+
+        linked_issue_numbers: List[int] = []
+        for pull_request in merged_prs:
+            pr_number = pull_request["number"]
+            pull_request_id = f"{repository_id}#{pr_number}"
+            pr_commits = pr_commit_results.get(pr_number, [])
+            commit_ids: List[str] = []
+
+            for item in pr_commits:
+                commit = add_commit(
+                    item,
+                    repository_id,
+                    commits_by_sha,
+                    pull_request_id=pull_request_id,
+                )
+                if commit["id"] not in commit_ids:
+                    commit_ids.append(commit["id"])
+
+            body = pull_request.get("body") or ""
+            issue_numbers = list(
+                dict.fromkeys(
+                    int(number) for number in closing_issue_pattern.findall(body)
+                )
+            )
+            linked_issue_numbers.extend(issue_numbers)
+
+            data["pull_requests"].append(
+                {
+                    "id": pull_request_id,
+                    "number": pr_number,
+                    "title": pull_request.get("title") or "",
+                    "body": body[:BODY_LIMIT],
+                    "author_login": author_login(pull_request),
+                    "created_at": pull_request.get("created_at"),
+                    "merged_at": pull_request.get("merged_at"),
+                    "url": pull_request.get("html_url"),
+                    "source_url": pull_request.get("html_url"),
+                    "commit_ids": commit_ids,
+                    "issue_ids": [],
+                    "closing_issue_numbers": issue_numbers,
+                }
+            )
+
+        missing_issue_numbers = [
+            number
+            for number in dict.fromkeys(linked_issue_numbers)
+            if f"{repository_id}#{number}" not in issues_by_id
+        ][:linked_issue_details]
+
+        if missing_issue_numbers:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                issue_futures = {
+                    pool.submit(client.get_json, f"/issues/{number}"): number
+                    for number in missing_issue_numbers
+                }
+                for future in as_completed(issue_futures):
+                    issue = future.result()
+                    if not issue.get("pull_request"):
+                        record = make_issue(issue, repository_id)
+                        issues_by_id[record["id"]] = record
+
+        for pull_request in data["pull_requests"]:
+            for number in pull_request.pop("closing_issue_numbers"):
+                issue_id = f"{repository_id}#{number}"
+                if issue_id in issues_by_id and issue_id not in pull_request["issue_ids"]:
+                    pull_request["issue_ids"].append(issue_id)
+
+        data["commits"] = list(commits_by_sha.values())
+        data["issues"] = list(issues_by_id.values())
+        return data, client.request_count
+
+
+def main():
+    args = parse_args()
+    repository_id = f"{args.owner}/{args.repo}"
+    print(f"Fetching public GitHub history for {repository_id}...")
+
+    data, request_count = fetch_repository_dataset(
+        args.owner,
+        args.repo,
+        commits=args.commits,
+        pull_requests=args.pull_requests,
+        issues=args.issues,
+        commit_details=args.commit_details,
+        linked_issue_details=args.linked_issue_details,
+    )
 
     if args.output:
         output_path = Path(args.output).expanduser()
@@ -323,9 +450,9 @@ def main():
         f"Repository: {repository_id} | Commits: {len(data['commits'])} "
         f"({detailed_commit_count} with changed-file details) | "
         f"Merged pull requests: {len(data['pull_requests'])} | "
-        f"Issues: {len(data['issues'])} | API requests: {client.request_count}"
+        f"Issues: {len(data['issues'])} | API requests: {request_count}"
     )
-    if not client.token:
+    if not os.getenv("GITHUB_TOKEN"):
         print("Using GitHub's public unauthenticated API; no paid service is involved.")
 
 

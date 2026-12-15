@@ -154,7 +154,7 @@ async function addRepository() {
   button.disabled = true;
   button.querySelector("span").textContent = "Importing…";
   status.className = "repo-status";
-  status.textContent = "Fetching recent GitHub history and saving it to Neo4j. This may take a few minutes…";
+  status.textContent = "Fetching recent GitHub history concurrently and saving to graph store…";
   saveRepositoryState();
 
   try {

@@ -3,10 +3,18 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from neo4j import GraphDatabase
+from graph_store import graph_store
+
+try:
+    from neo4j import GraphDatabase
+except ImportError:  # pragma: no cover
+    GraphDatabase = None
+
 
 def import_data(tx, data):
+    """Batched Neo4j Cypher import using UNWIND to avoid N+1 round-trips."""
     repo = data["repository"]
+    repo_id = repo["id"]
 
     tx.run(
         """
@@ -15,146 +23,163 @@ def import_data(tx, data):
             r.source_url = $source_url,
             r.url = $source_url
         """,
-        id=repo["id"],
+        id=repo_id,
         name=repo["name"],
-        source_url=repo["source_url"],
+        source_url=repo.get("source_url"),
     )
 
-    for commit in data["commits"]:
+    commits = data.get("commits", [])
+    if commits:
+        commit_rows = [
+            {
+                "id": c["id"],
+                "message": c.get("message", ""),
+                "date": c.get("committed_at"),
+                "author": c.get("author_login"),
+                "source_url": c.get("source_url"),
+                "files": [
+                    {"id": f"{repo_id}:{path}", "path": path}
+                    for path in c.get("files", [])
+                ],
+            }
+            for c in commits
+        ]
         tx.run(
             """
             MATCH (r:Repository {id: $repo_id})
-            MERGE (c:Commit {id: $commit_id})
-            SET c.message = $message,
-                c.date = $date,
-                c.author = $author,
-                c.source_url = $source_url,
-                c.url = $source_url
+            UNWIND $rows AS row
+            MERGE (c:Commit {id: row.id})
+            SET c.message = row.message,
+                c.date = row.date,
+                c.author = row.author,
+                c.source_url = row.source_url,
+                c.url = row.source_url
             MERGE (r)-[:HAS_COMMIT]->(c)
+            FOREACH (_ IN CASE WHEN row.author IS NOT NULL THEN [1] ELSE [] END |
+                MERGE (d:Developer {id: 'github:' + row.author})
+                SET d.login = row.author
+                MERGE (c)-[:AUTHORED_BY]->(d)
+            )
+            FOREACH (file IN row.files |
+                MERGE (f:File {id: file.id})
+                SET f.path = file.path
+                MERGE (c)-[:CHANGED]->(f)
+            )
             """,
-            repo_id=repo["id"],
-            commit_id=commit["id"],
-            message=commit.get("message", ""),
-            date=commit.get("committed_at"),
-            author=commit.get("author_login"),
-            source_url=commit.get("source_url"),
+            repo_id=repo_id,
+            rows=commit_rows,
         )
 
-        author = commit.get("author_login")
-        if author:
-            tx.run(
-                """
-                MATCH (c:Commit {id: $commit_id})
-                MERGE (d:Developer {id: $developer_id})
-                SET d.login = $login
-                MERGE (c)-[:AUTHORED_BY]->(d)
-                """,
-                commit_id=commit["id"],
-                developer_id=f"github:{author}",
-                login=author,
-            )
-
-        for path in commit.get("files", []):
-            tx.run(
-                """
-                MATCH (c:Commit {id: $commit_id})
-                MERGE (f:File {id: $file_id})
-                SET f.path = $path
-                MERGE (c)-[:CHANGED]->(f)
-                """,
-                commit_id=commit["id"],
-                file_id=f'{repo["id"]}:{path}',
-                path=path,
-            )
-
-    for issue in data.get("issues", []):
+    issues = data.get("issues", [])
+    if issues:
+        issue_rows = [
+            {
+                "id": i["id"],
+                "title": i.get("title", ""),
+                "body": i.get("body") or i.get("body_excerpt", ""),
+                "author": i.get("author_login"),
+                "created_at": i.get("created_at"),
+                "source_url": i.get("source_url"),
+            }
+            for i in issues
+        ]
         tx.run(
             """
             MATCH (r:Repository {id: $repo_id})
-            MERGE (i:Issue {id: $id})
-            SET i.title = $title,
-                i.body = $body,
-                i.author = $author,
-                i.created_at = $created_at,
-                i.source_url = $source_url,
-                i.url = $source_url
+            UNWIND $rows AS row
+            MERGE (i:Issue {id: row.id})
+            SET i.title = row.title,
+                i.body = row.body,
+                i.author = row.author,
+                i.created_at = row.created_at,
+                i.source_url = row.source_url,
+                i.url = row.source_url
             MERGE (r)-[:HAS_ISSUE]->(i)
             """,
-            repo_id=repo["id"],
-            id=issue["id"],
-            title=issue.get("title", ""),
-            body=issue.get("body") or issue.get("body_excerpt", ""),
-            author=issue.get("author_login"),
-            created_at=issue.get("created_at"),
-            source_url=issue.get("source_url"),
+            repo_id=repo_id,
+            rows=issue_rows,
         )
 
-    for pull_request in data.get("pull_requests", []):
+    pull_requests = data.get("pull_requests", [])
+    if pull_requests:
+        pr_rows = [
+            {
+                "id": p["id"],
+                "title": p.get("title", ""),
+                "body": p.get("body", ""),
+                "author": p.get("author_login"),
+                "source_url": p.get("source_url"),
+                "created_at": p.get("created_at"),
+                "merged_at": p.get("merged_at"),
+                "commit_ids": p.get("commit_ids", []),
+                "issue_ids": p.get("issue_ids", []),
+            }
+            for p in pull_requests
+        ]
         tx.run(
             """
             MATCH (r:Repository {id: $repo_id})
-            MERGE (p:PullRequest {id: $id})
-            SET p.title = $title,
-                p.body = $body,
-                p.author = $author,
-                p.source_url = $source_url,
-                p.url = $source_url,
-                p.created_at = $created_at,
-                p.merged_at = $merged_at
+            UNWIND $rows AS row
+            MERGE (p:PullRequest {id: row.id})
+            SET p.title = row.title,
+                p.body = row.body,
+                p.author = row.author,
+                p.source_url = row.source_url,
+                p.url = row.source_url,
+                p.created_at = row.created_at,
+                p.merged_at = row.merged_at
             MERGE (r)-[:HAS_PULL_REQUEST]->(p)
             """,
-            repo_id=repo["id"],
-            id=pull_request["id"],
-            title=pull_request.get("title", ""),
-            body=pull_request.get("body", ""),
-            author=pull_request.get("author_login"),
-            source_url=pull_request.get("source_url"),
-            created_at=pull_request.get("created_at"),
-            merged_at=pull_request.get("merged_at"),
+            repo_id=repo_id,
+            rows=pr_rows,
         )
-
-        for commit_id in pull_request.get("commit_ids", []):
-            tx.run(
-                """
-                MATCH (p:PullRequest {id: $pr_id})
-                MATCH (c:Commit {id: $commit_id})
-                MERGE (p)-[:INCLUDES_COMMIT]->(c)
-                """,
-                pr_id=pull_request["id"],
-                commit_id=commit_id,
-            )
-
-        for issue_id in pull_request.get("issue_ids", []):
-            tx.run(
-                """
-                MATCH (p:PullRequest {id: $pr_id})
-                MATCH (i:Issue {id: $issue_id})
-                MERGE (p)-[:REFERENCES_ISSUE]->(i)
-                """,
-                pr_id=pull_request["id"],
-                issue_id=issue_id,
-            )
+        tx.run(
+            """
+            UNWIND $rows AS row
+            MATCH (p:PullRequest {id: row.id})
+            UNWIND row.commit_ids AS commit_id
+            MATCH (c:Commit {id: commit_id})
+            MERGE (p)-[:INCLUDES_COMMIT]->(c)
+            """,
+            rows=pr_rows,
+        )
+        tx.run(
+            """
+            UNWIND $rows AS row
+            MATCH (p:PullRequest {id: row.id})
+            UNWIND row.issue_ids AS issue_id
+            MATCH (i:Issue {id: issue_id})
+            MERGE (p)-[:REFERENCES_ISSUE]->(i)
+            """,
+            rows=pr_rows,
+        )
 
 
 def import_repository_data(data):
-    """Import one normalized repository dataset into the configured Neo4j DB."""
+    """Import one normalized repository dataset into the always-on local store
+    and optionally mirror to Neo4j if configured and reachable.
+    """
+    graph_store.import_repository_data(data)
+
     load_dotenv(Path(__file__).with_name(".env"))
-
     uri = os.getenv("NEO4J_URI")
-    username = os.getenv("NEO4J_USERNAME")
+    username = os.getenv("NEO4J_USERNAME") or os.getenv("NEO4J_USER")
     password = os.getenv("NEO4J_PASSWORD")
-    if not all([uri, username, password]):
-        raise RuntimeError(
-            "Set NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD "
-            "in prototype/backend/.env"
-        )
 
-    driver = GraphDatabase.driver(uri, auth=(username, password))
-    try:
-        with driver.session() as session:
-            session.execute_write(import_data, data)
-    finally:
-        driver.close()
+    if GraphDatabase is not None and all([uri, username, password]):
+        try:
+            driver = GraphDatabase.driver(
+                uri,
+                auth=(username, password),
+                connection_timeout=3.0,
+            )
+            try:
+                with driver.session() as session:
+                    session.execute_write(import_data, data)
+            finally:
+                driver.close()
+        except Exception as exc:
+            print(f"Optional Neo4j mirror skipped ({exc}). Local graph store is up to date.")
 
 
 def main():
@@ -163,7 +188,7 @@ def main():
         data = json.load(file)
 
     import_repository_data(data)
-    print("Final GitHub dataset imported into Neo4j.")
+    print("Final GitHub dataset imported into graph store.")
 
 
 if __name__ == "__main__":
